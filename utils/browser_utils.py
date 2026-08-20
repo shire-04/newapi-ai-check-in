@@ -86,6 +86,33 @@ def filter_cookies(cookies: list[dict], origin: str) -> dict:
     return user_cookies
 
 
+def to_browser_cookies(cookies: dict, origin: str) -> list[dict]:
+    """将 {name: value} 形式的 cookies 转换为 Camoufox/Playwright 需要的 cookie 列表
+
+    Args:
+        cookies: cookies 字典 {name: value}
+        origin: Provider 的 origin URL (例如: https://api.example.com)
+
+    Returns:
+        Camoufox cookie 字典列表
+    """
+    domain = urlparse(origin).netloc
+
+    return [
+        {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": "/",
+            "secure": origin.startswith("https"),
+            "httpOnly": False,
+            "sameSite": "Lax",
+        }
+        for name, value in cookies.items()
+        if name and value
+    ]
+
+
 def get_random_user_agent() -> str:
     """获取随机的现代浏览器 User Agent 字符串
 

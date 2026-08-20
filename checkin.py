@@ -14,7 +14,14 @@ from urllib.parse import urlparse, urlencode
 from curl_cffi import requests as curl_requests
 from camoufox.async_api import AsyncCamoufox
 from utils.config import AccountConfig, ProviderConfig
-from utils.browser_utils import parse_cookies, filter_cookies, get_random_user_agent, take_screenshot, aliyun_captcha_check
+from utils.browser_utils import (
+    parse_cookies,
+    filter_cookies,
+    get_random_user_agent,
+    take_screenshot,
+    aliyun_captcha_check,
+    to_browser_cookies,
+)
 from utils.get_cf_clearance import get_cf_clearance
 from utils.http_utils import proxy_resolve, response_resolve
 from utils.topup import topup
@@ -520,10 +527,8 @@ class CheckIn:
             if response.status_code == 200:
                 json_data = response_resolve(response, "get_auth_state", self.account_name)
                 if json_data is None:
-                    return {
-                        "success": False,
-                        "error": "Failed to get auth state: Invalid response type (saved to logs)",
-                    }
+                    print(f"ℹ️ {self.account_name}: Retrying auth state request in browser")
+                    return await self.get_auth_state_with_browser()
 
                 # 检查响应是否成功
                 if json_data.get("success"):
@@ -577,22 +582,120 @@ class CheckIn:
                         "success": False,
                         "error": f"Failed to get auth state: {error_msg}",
                     }
-            return {
-                "success": False,
-                "error": f"Failed to get auth state: HTTP {response.status_code}",
-            }
+            print(f"ℹ️ {self.account_name}: Retrying auth state request in browser after HTTP {response.status_code}")
+            return await self.get_auth_state_with_browser()
         except Exception as e:
+            print(f"ℹ️ {self.account_name}: Retrying auth state request in browser after error: {e}")
+            return await self.get_auth_state_with_browser()
+
+    async def _wait_for_page_ready(self, page) -> None:
+        """等待页面加载完成"""
+        try:
+            await page.wait_for_function('document.readyState === "complete"', timeout=5000)
+        except Exception:
+            await page.wait_for_timeout(3000)
+
+    def _log_user_info_fields(self, user_data: dict) -> None:
+        """DEBUG 模式下打印用户信息的字段名，用于排查站点特有的签到字段
+
+        只打印字段名；额外打印签到相关字段的值。不打印 access_token 等敏感字段的值。
+        """
+        if os.getenv("DEBUG", "false").lower() not in ("true", "1", "yes"):
+            return
+        if not isinstance(user_data, dict):
+            return
+
+        print(f"🔍 {self.account_name}: User info fields: {sorted(user_data)}")
+        for key, value in sorted(user_data.items()):
+            if any(token in key.lower() for token in ("check_in", "checkin", "sign_in", "signin")):
+                print(f"  🔍 {self.account_name}: {key} = {value!r}")
+
+    def _resolve_user_info(self, json_data: dict) -> dict:
+        """将用户信息接口的响应解析为统一的额度信息
+
+        HTTP 与浏览器两条路径共用，保证上报结构一致。
+
+        Args:
+            json_data: 用户信息接口返回的 JSON
+
+        Returns:
+            包含 success、quota、used_quota、bonus_quota、display 或 error 的字典
+        """
+        if not json_data.get("success"):
             return {
                 "success": False,
-                "error": f"Failed to get auth state, {e}",
+                "error": f"Failed to get user info: {json_data.get('message', 'Unknown error')}",
             }
 
-    async def get_user_info_with_browser(self, auth_cookies: list[dict]) -> dict:
+        user_data = json_data.get("data") or {}
+        self._log_user_info_fields(user_data)
+
+        quota = round(user_data.get("quota", 0) / 500000, 2)
+        used_quota = round(user_data.get("used_quota", 0) / 500000, 2)
+        bonus_quota = round(user_data.get("bonus_quota", 0) / 500000, 2)
+
+        return {
+            "success": True,
+            "quota": quota,
+            "used_quota": used_quota,
+            "bonus_quota": bonus_quota,
+            "display": f"Current balance: ${quota}, Used: ${used_quota}, Bonus: ${bonus_quota}",
+        }
+
+    async def _fetch_json_in_page(self, page, url: str) -> dict | None:
+        """在页面上下文中请求 JSON
+
+        浏览器能执行阿里云 WAF 的 JS 挑战，HTTP 客户端做不到，
+        所以被 WAF 拦截的接口只能在页面里请求。
+
+        Args:
+            page: Camoufox/Playwright 页面对象
+            url: 要请求的接口 URL
+
+        Returns:
+            解析后的 JSON；响应不是 JSON（通常是 WAF 拦截页）时返回 None
+        """
+        result = await page.evaluate(
+            """async (url) => {
+                try {
+                    const response = await fetch(url, {credentials: 'include'});
+                    const text = await response.text();
+                    try {
+                        return {json: JSON.parse(text), status: response.status};
+                    } catch (parseError) {
+                        return {status: response.status, snippet: text.slice(0, 200)};
+                    }
+                } catch (e) {
+                    return {status: 0, snippet: String(e)};
+                }
+            }""",
+            url,
+        )
+
+        if result and result.get("json") is not None:
+            return result["json"]
+
+        result = result or {}
+        print(
+            f"⚠️ {self.account_name}: Non-JSON response from {url} "
+            f"(HTTP {result.get('status', 'n/a')}): {str(result.get('snippet', ''))[:120]}"
+        )
+        return None
+
+    async def get_user_info_with_browser(self, auth_cookies: list[dict] | dict) -> dict:
         """使用 Camoufox 获取用户信息
+
+        作为 HTTP 请求被阿里云 WAF 拦截后的兜底：WAF 对 curl_cffi 返回滑块验证页，
+        但真浏览器可以跑完它的 JS 挑战。
+
+        Args:
+            auth_cookies: cookies 字典 {name: value} 或 Camoufox cookie 列表
 
         Returns:
             包含 success、quota、used_quota 或 error 的字典
         """
+        if isinstance(auth_cookies, dict):
+            auth_cookies = to_browser_cookies(auth_cookies, self.provider_config.origin)
         print(
             f"ℹ️ {self.account_name}: Starting browser to get user info (using proxy: {'true' if self.camoufox_proxy_config else 'false'})"
         )
@@ -609,58 +712,57 @@ class CheckIn:
                 proxy=self.camoufox_proxy_config,
                 os="macos",  # 强制使用 macOS 指纹，避免跨平台指纹不一致问题
             ) as browser:
+                if auth_cookies:
+                    await browser.add_cookies(auth_cookies)
+                    print(f"ℹ️ {self.account_name}: Set {len(auth_cookies)} cookies before requesting user info")
+                else:
+                    print(f"⚠️ {self.account_name}: No cookies to set, user info request will be unauthenticated")
+
                 page = await browser.new_page()
 
-                browser.add_cookies(auth_cookies)
-
                 try:
-                    # 1. 打开登录页面
+                    user_info_url = self.provider_config.get_user_info_url()
+
+                    # 1. 打开站点主页，让浏览器先拿到 WAF cookies
                     print(f"ℹ️ {self.account_name}: Opening main page")
                     await page.goto(self.provider_config.origin, wait_until="networkidle")
-
-                    # 等待页面完全加载
-                    try:
-                        await page.wait_for_function('document.readyState === "complete"', timeout=5000)
-                    except Exception:
-                        await page.wait_for_timeout(3000)
+                    await self._wait_for_page_ready(page)
 
                     if self.provider_config.aliyun_captcha:
                         captcha_check = await aliyun_captcha_check(page, self.account_name)
                         if captcha_check:
                             await page.wait_for_timeout(3000)
 
-                    # 获取用户信息
-                    response = await page.evaluate(
-                        f"""async () => {{
-                           const response = await fetch(
-                               '{self.provider_config.get_user_info_url()}'
-                           );
-                           const data = await response.json();
-                           return data;
-                        }}"""
-                    )
+                    # 2. 在页面里请求用户信息
+                    json_data = await self._fetch_json_in_page(page, user_info_url)
 
-                    if response and "data" in response:
-                        user_data = response.get("data", {})
-                        quota = round(user_data.get("quota", 0) / 500000, 2)
-                        used_quota = round(user_data.get("used_quota", 0) / 500000, 2)
-                        bonus_quota = round(user_data.get("bonus_quota", 0) / 500000, 2)
-                        print(
-                            f"✅ {self.account_name}: "
-                            f"Current balance: ${quota}, Used: ${used_quota}, Bonus: ${bonus_quota}"
-                        )
+                    if json_data is None:
+                        # fetch 仍被 WAF 拦截：直接导航到接口地址，让 JS 挑战在顶层文档里跑完，
+                        # 拿到 acw_sc__v2 之后再请求一次
+                        print(f"ℹ️ {self.account_name}: Navigating to user info URL to clear the WAF challenge")
+                        await page.goto(user_info_url, wait_until="networkidle")
+                        await self._wait_for_page_ready(page)
+
+                        if self.provider_config.aliyun_captcha:
+                            captcha_check = await aliyun_captcha_check(page, self.account_name)
+                            if captcha_check:
+                                await page.wait_for_timeout(3000)
+
+                        json_data = await self._fetch_json_in_page(page, user_info_url)
+
+                    if json_data is None:
+                        await take_screenshot(page, "user_info_waf_blocked", self.account_name)
                         return {
-                            "success": True,
-                            "quota": quota,
-                            "used_quota": used_quota,
-                            "bonus_quota": bonus_quota,
-                            "display": f"Current balance: ${quota}, Used: ${used_quota}, Bonus: ${bonus_quota}",
+                            "success": False,
+                            "error": "Failed to get user info: no JSON response (blocked by WAF)",
                         }
 
-                    return {
-                        "success": False,
-                        "error": f"Failed to get user info, \n{json.dumps(response, indent=2)}",
-                    }
+                    result = self._resolve_user_info(json_data)
+                    if result.get("success"):
+                        print(f"✅ {self.account_name}: {result['display']}")
+                    else:
+                        print(f"❌ {self.account_name}: {result['error']}")
+                    return result
 
                 except Exception as e:
                     print(f"❌ {self.account_name}: Failed to get user info, {e}")
@@ -677,44 +779,12 @@ class CheckIn:
             if response.status_code == 200:
                 json_data = response_resolve(response, "get_user_info", self.account_name)
                 if json_data is None:
-                    # 尝试从浏览器获取用户信息
-                    # print(f"ℹ️ {self.account_name}: Getting user info from browser")
-                    # try:
-                    #     user_info_result = await self.get_user_info_with_browser()
-                    #     if user_info_result.get("success"):
-                    #         return user_info_result
-                    #     else:
-                    #         error_msg = user_info_result.get("error", "Unknown error")
-                    #         print(f"⚠️ {self.account_name}: {error_msg}")
-                    # except Exception as browser_err:
-                    #     print(
-                    #         f"⚠️ {self.account_name}: "
-                    #         f"Failed to get user info from browser: {browser_err}"
-                    #     )
+                    # 响应不是 JSON，基本只有一种情况：被 WAF 拦下了。
+                    # HTTP 客户端跑不了 WAF 的 JS 挑战，改用浏览器重试。
+                    print(f"ℹ️ {self.account_name}: Retrying user info request in browser")
+                    return await self.get_user_info_with_browser(session.cookies.get_dict())
 
-                    return {
-                        "success": False,
-                        "error": "Failed to get user info: Invalid response type (saved to logs)",
-                    }
-
-                if json_data.get("success"):
-                    user_data = json_data.get("data", {})
-                    quota = round(user_data.get("quota", 0) / 500000, 2)
-                    used_quota = round(user_data.get("used_quota", 0) / 500000, 2)
-                    bonus_quota = round(user_data.get("bonus_quota", 0) / 500000, 2)
-                    return {
-                        "success": True,
-                        "quota": quota,
-                        "used_quota": used_quota,
-                        "bonus_quota": bonus_quota,
-                        "display": f"Current balance: ${quota}, Used: ${used_quota}, Bonus: ${bonus_quota}",
-                    }
-                else:
-                    error_msg = json_data.get("message", "Unknown error")
-                    return {
-                        "success": False,
-                        "error": f"Failed to get user info: {error_msg}",
-                    }
+                return self._resolve_user_info(json_data)
             return {
                 "success": False,
                 "error": f"Failed to get user info: HTTP {response.status_code}",
@@ -1236,7 +1306,7 @@ class CheckIn:
                     updated_headers.update(oauth_browser_headers)
 
                 merged_cookies = {**bypass_cookies, **user_cookies}
-                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user, impersonate)
+                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user)
             elif success and "code" in result_data and "state" in result_data:
                 # 收到 OAuth code，通过 HTTP 调用回调接口获取 api_user
                 print(f"ℹ️ {self.account_name}: Received OAuth code, calling callback API")
@@ -1277,7 +1347,7 @@ class CheckIn:
                                     f"ℹ️ {self.account_name}: Extracted {len(user_cookies)} user cookies: {list(user_cookies.keys())}"
                                 )
                                 merged_cookies = {**bypass_cookies, **user_cookies}
-                                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user, impersonate)
+                                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user)
                             else:
                                 print(f"❌ {self.account_name}: No user ID in callback response")
                                 return False, {"error": "No user ID in OAuth callback response"}
@@ -1399,7 +1469,7 @@ class CheckIn:
                     updated_headers.update(oauth_browser_headers)
 
                 merged_cookies = {**bypass_cookies, **user_cookies}
-                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user, impersonate)
+                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user)
             elif success and "code" in result_data and "state" in result_data:
                 # 收到 OAuth code，通过 HTTP 调用回调接口获取 api_user
                 print(f"ℹ️ {self.account_name}: Received OAuth code, calling callback API")
@@ -1440,7 +1510,7 @@ class CheckIn:
                                     f"ℹ️ {self.account_name}: Extracted {len(user_cookies)} user cookies: {list(user_cookies.keys())}"
                                 )
                                 merged_cookies = {**bypass_cookies, **user_cookies}
-                                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user, impersonate)
+                                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user)
                             else:
                                 print(f"❌ {self.account_name}: No user ID in callback response")
                                 return False, {"error": "No user ID in OAuth callback response"}
@@ -1546,7 +1616,7 @@ class CheckIn:
             print(f"ℹ️ {self.account_name}: Extracted {len(user_cookies)} site login cookies: {list(user_cookies.keys())}")
 
             merged_cookies = {**bypass_cookies, **user_cookies}
-            return await self.check_in_with_cookies(merged_cookies, common_headers, api_user, impersonate)
+            return await self.check_in_with_cookies(merged_cookies, common_headers, api_user)
 
         except Exception as e:
             print(f"❌ {self.account_name}: Error occurred during site login process - {e}")
@@ -1820,7 +1890,7 @@ class CheckIn:
                     updated_headers.update(browser_headers)
 
                 impersonate = get_curl_cffi_impersonate(updated_headers.get("User-Agent", ""))
-                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user, impersonate)
+                return await self.check_in_with_cookies(merged_cookies, updated_headers, api_user)
 
             except Exception as e:
                 print(f"❌ {self.account_name}: Error occurred during site browser login process - {e}")
@@ -2075,5 +2145,3 @@ class CheckIn:
         print(f"\n🎯 {self.account_name}: {successful_count}/{len(results)} authentication methods successful")
 
         return results
-
-   

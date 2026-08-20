@@ -8,7 +8,7 @@ import os
 from urllib.parse import urlparse, parse_qs
 from camoufox.async_api import AsyncCamoufox
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
-from utils.browser_utils import filter_cookies, take_screenshot, save_page_content_to_file
+from utils.browser_utils import aliyun_captcha_check, filter_cookies, save_page_content_to_file, take_screenshot
 from utils.config import ProviderConfig
 from utils.wait_for_secrets import WaitForSecrets
 from utils.get_headers import get_browser_headers, print_browser_headers
@@ -293,6 +293,11 @@ class GitHubSignIn:
                         print(f"ℹ️ {self.account_name}: Waiting for OAuth callback to: {redirect_pattern}")
                         await page.wait_for_url(redirect_pattern, timeout=30000)
                         await page.wait_for_timeout(5000)
+
+                        if self.provider_config.aliyun_captcha:
+                            captcha_ok = await aliyun_captcha_check(page, self.account_name)
+                            if not captcha_ok:
+                                return False, {"error": "Aliyun captcha verification failed"}, None
 
                         # 检查是否在 Cloudflare 验证页面
                         page_title = await page.title()
